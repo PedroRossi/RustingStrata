@@ -5450,20 +5450,26 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                     p1[nt * 8 + 2 * src + 1] = (w1 >> 16) | (w1 & 0xffff0000u);
                 }
             }
+            // FP16 sums of 8 keys, each added to the FP32 output: one FP16 sum over the whole tile (16-64 keys) put the
+            // result 6-16x further from decode than the f16 mma path (attn_prefill_matches_decode 9.6e-4 > 5e-4; 4.0e-4).
+            static_assert(FA_BKL % 8 == 0, "PV sums 8 keys at a time");
 #pragma unroll
             for (int d = 0; d < HD / 8; d++) {
-                u32 oh0 = 0, oh1 = 0;
                 const u16* vp = vs + d * 8 + 2 * t4;
 #pragma unroll
-                for (int k = 0; k < FA_BKL; k++) {
-                    u32 v2 = *(const u32*)(vp + k * PQ);
-                    oh0 = fma_f16x2(p0[k], v2, oh0);
-                    oh1 = fma_f16x2(p1[k], v2, oh1);
+                for (int k0 = 0; k0 < FA_BKL; k0 += 8) {
+                    u32 oh0 = 0, oh1 = 0;
+#pragma unroll
+                    for (int k = k0; k < k0 + 8; k++) {
+                        u32 v2 = *(const u32*)(vp + k * PQ);
+                        oh0 = fma_f16x2(p0[k], v2, oh0);
+                        oh1 = fma_f16x2(p1[k], v2, oh1);
+                    }
+                    o[d][0] += h2f((u16)oh0);
+                    o[d][1] += h2f((u16)(oh0 >> 16));
+                    o[d][2] += h2f((u16)oh1);
+                    o[d][3] += h2f((u16)(oh1 >> 16));
                 }
-                o[d][0] += h2f((u16)oh0);
-                o[d][1] += h2f((u16)(oh0 >> 16));
-                o[d][2] += h2f((u16)oh1);
-                o[d][3] += h2f((u16)(oh1 >> 16));
             }
         }
 #else
