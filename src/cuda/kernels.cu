@@ -2857,14 +2857,18 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
 // A block takes 32 query rows of head blockIdx.y (8 a warp) and walks the keys 32 at a time through shared memory,
 // one key a lane, with an online softmax. The 8 rows of a warp share each K and V load; the probabilities go through
 // shared memory, and each lane keeps its own part of the softmax sum until the end. A key row takes hd + 1 floats so
-// the 32 lanes, each on its own key, hit 32 banks. Shared memory: (64 * hd + 32 * (hd + 1) + 1024) floats.
+// the 32 lanes, each on its own key, hit 32 banks (hd + 4 with float4 loads when hd % 4 == 0). Shared memory:
+// (64 * hd + 32 * kp + 1024) floats, kp the padded key row.
 extern "C" __global__ void vit_attn(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
     extern __shared__ float sm[];
     float* qs = sm;
     float* vs = qs + 32 * hd;
     float* ks = vs + 32 * hd;
+    // Key rows padded to hd + 4 when hd % 4 == 0 (float4 loads, 4 banks a lane, still conflict-free), else hd + 1.
+    const bool v4 = (hd & 3) == 0;
+    const int kp = v4 ? hd + 4 : hd + 1;
     const int h = blockIdx.y, q0 = blockIdx.x * 32, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    float* ps = ks + 32 * (hd + 1) + w * 256;
+    float* ps = ks + 32 * kp + w * 256;
     const float* qw = qs + w * 8 * hd;
     const size_t ld = (size_t)nh * hd;
     for (int i = threadIdx.x; i < 32 * hd; i += blockDim.x) {
@@ -2884,19 +2888,31 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
             const int r = i / hd, d = i - r * hd;
             const bool in = k0 + r < n;
             const size_t g = (k0 + r) * ld + h * hd + d;
-            ks[r * (hd + 1) + d] = in ? k[g] : 0.f;
+            ks[r * kp + d] = in ? k[g] : 0.f;
             vs[i] = in ? v[g] : 0.f;
         }
         __syncthreads();
         const bool valid = k0 + lane < n;
-        const float* kr = ks + lane * (hd + 1);
+        const float* kr = ks + lane * kp;
         float s[8];
 #pragma unroll
         for (int r = 0; r < 8; r++) s[r] = 0.f;
-        for (int d = 0; d < hd; d++) {
-            const float kd = kr[d];
+        // Shared-memory loads, not FMAs, bound this loop: 4 dimensions per load cut them 4x.
+        if (v4) {
+            for (int d = 0; d < hd; d += 4) {
+                const float4 kd = *(const float4*)(kr + d);
 #pragma unroll
-            for (int r = 0; r < 8; r++) s[r] += qw[r * hd + d] * kd;
+                for (int r = 0; r < 8; r++) {
+                    const float4 qd = *(const float4*)(qw + r * hd + d);
+                    s[r] += qd.x * kd.x + qd.y * kd.y + qd.z * kd.z + qd.w * kd.w;
+                }
+            }
+        } else {
+            for (int d = 0; d < hd; d++) {
+                const float kd = kr[d];
+#pragma unroll
+                for (int r = 0; r < 8; r++) s[r] += qw[r * hd + d] * kd;
+            }
         }
 #pragma unroll
         for (int r = 0; r < 8; r++) {
@@ -2911,14 +2927,18 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
             ps[r * 32 + lane] = p;
         }
         __syncwarp();
-        for (int j = 0; j < 32; j++) {
-            const float* vr = vs + j * hd;
+        // 4 keys a step: one float4 of probabilities per row instead of four scalar loads.
+        for (int j = 0; j < 32; j += 4) {
+            float4 pr[8];
+#pragma unroll
+            for (int r = 0; r < 8; r++) pr[r] = *(const float4*)(ps + r * 32 + j);
 #pragma unroll
             for (int c = 0; c < 4; c++) {
                 if (lane + 32 * c >= hd) continue;
-                const float vv = vr[lane + 32 * c];
+                const float* vc = vs + j * hd + lane + 32 * c;
+                const float v0 = vc[0], v1 = vc[hd], v2 = vc[2 * hd], v3 = vc[3 * hd];
 #pragma unroll
-                for (int r = 0; r < 8; r++) o[r][c] += ps[r * 32 + j] * vv;
+                for (int r = 0; r < 8; r++) o[r][c] += pr[r].x * v0 + pr[r].y * v1 + pr[r].z * v2 + pr[r].w * v3;
             }
         }
         __syncwarp();

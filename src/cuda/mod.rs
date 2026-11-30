@@ -1714,8 +1714,8 @@ impl Backend for Gpu {
     }
 
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
-        // Within the 48 KiB a block gets without an opt-in: hd up to 117.
-        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        // Within the 48 KiB a block gets without an opt-in: hd up to 116. Key rows: hd + 4 floats when hd % 4 == 0, else hd + 1.
+        let smem = (64 * hd + 32 * (if hd % 4 == 0 { hd + 4 } else { hd + 1 }) + 1024) * 4;
         anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
         launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
             q, k, v, out, n as i32, nh as i32, hd as i32, scale);
