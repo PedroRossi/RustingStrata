@@ -391,6 +391,9 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name))
 }
 
+/// Whether `STRATA_MMQ`'s comma-separated list names `ty`: any case, spaces allowed (`q5_k, Q6_K`).
+fn mmq_list(v: &str, ty: GgmlType) -> bool { v.split(',').any(|t| t.trim().eq_ignore_ascii_case(ty.name())) }
+
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
@@ -763,9 +766,17 @@ impl Gpu {
     /// `STRATA_MMQ=q5_k,q6_k,..` overrides the default list.
     /// Type policy only: the CUDA launcher additionally requires the arch to have int8 tensor cores (`gemm_raw`), so
     /// a consumer of the decision must use `Backend::mmq`, which the CUDA backend overrides with `int8_gemm_arch`.
-    pub fn mmq(ty: GgmlType) -> bool {
+    pub fn mmq(ty: GgmlType) -> bool { Self::mmq_policy(ty, false) }
+
+    /// `mmq` for a device: `dp4a` is the TU11x `__dp4a` path, where IQ2_XS and IQ2_S take the int8 GEMM too. There a
+    /// scale per 16 costs one FMA per 16-deep dot product, not a second pass over mma results: IQ2_XS runs at
+    /// 4.30 TFLOP/s against 1.47 on f16 on a GTX 1660 SUPER, the rate of the other types.
+    pub fn mmq_policy(ty: GgmlType, dp4a: bool) -> bool {
         // IQ2_XS (and IQ2_S) has a scale per 16: its int8 path spends as long scaling mma results as in the mma, and loses to f16 (#31).
-        !Self::float_ty(ty) && std::env::var("STRATA_MMQ").map(|v| v.split(',').any(|t| t == ty.name())).unwrap_or(!matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics())
+        !Self::float_ty(ty) && match std::env::var("STRATA_MMQ") {
+            Ok(v) => mmq_list(&v, ty),
+            Err(_) => dp4a || !matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics(),
+        }
     }
 
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
@@ -796,7 +807,7 @@ impl Gpu {
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
         // kernels are not loaded (`i8_gemm`), so this gate must dominate `STRATA_MMQ`; they take the f16 gemm_*/gemms_*.
-        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && Self::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && Self::mmq_policy(ty, self.dp4a_gemm) && cols.is_multiple_of(128);
         if !int8 || (!reuse && self.nb.load(Relaxed) < BESIDE) {
             if !same { q8.1 = None; }
             // A batched decode step of few blocks (an f16-path type such as BF16: k_proj is 16 blocks of 64 rows,
@@ -901,7 +912,7 @@ impl Gpu {
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !(self.int8_mma || self.dp4a_gemm) || !Self::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !(self.int8_mma || self.dp4a_gemm) || !Self::mmq_policy(ty, self.dp4a_gemm) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1096,7 +1107,7 @@ impl Backend for Gpu {
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
     /// tensor cores (Volta), so a test comparing kernels must not expect `gemmi_*` there.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm) && Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm) && Gpu::mmq_policy(ty, self.dp4a_gemm) }
     /// sm_70 runs `mma16816` on CUDA cores (the `__CUDA_ARCH__ < 800` branch in kernels.cu): the same f16 products
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
@@ -1316,7 +1327,7 @@ impl Backend for Gpu {
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
-    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && Self::mmq(ty) }
+    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && Self::mmq_policy(ty, self.dp4a_gemm) }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
@@ -1908,6 +1919,23 @@ mod tests {
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
         let fma = super::device_source(0, 0, false, true);
         super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
+    }
+
+    #[test]
+    fn strata_mmq_names_any_case_and_spaces() {
+        assert!(super::mmq_list("q5_k,q6_k", crate::quant::GgmlType::Q5K) && super::mmq_list("Q8_0, IQ2_XS ", crate::quant::GgmlType::IQ2XS));
+        assert!(!super::mmq_list("q5_k", crate::quant::GgmlType::Q6K) && !super::mmq_list("", crate::quant::GgmlType::Q4K));
+    }
+
+    /// Upstream's policy keeps IQ2_XS/IQ2_S on f16 (an int8 tensor-core trade-off); the TU11x `__dp4a` path takes them.
+    #[test]
+    fn dp4a_policy_takes_iq2() {
+        if std::env::var_os("STRATA_MMQ").is_some() || super::llama_numerics() { return; }
+        for ty in [crate::quant::GgmlType::IQ2XS, crate::quant::GgmlType::IQ2S] {
+            assert!(super::Gpu::mmq_policy(ty, true) && !super::Gpu::mmq_policy(ty, false) && !super::Gpu::mmq(ty), "{}", ty.name());
+        }
+        assert!(super::Gpu::mmq_policy(crate::quant::GgmlType::Q4K, false) && super::Gpu::mmq_policy(crate::quant::GgmlType::Q4K, true));
+        assert!(!super::Gpu::mmq_policy(crate::quant::GgmlType::BF16, true));
     }
 
     #[test]
