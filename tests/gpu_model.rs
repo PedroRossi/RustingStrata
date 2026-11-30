@@ -62,6 +62,9 @@ fn prefill_matches_reference() {
     let slack = if common::is_default_model(&p) { 1.5 } else { 3.0 };
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
+        // TU11x's dp4a path quantizes IQ2_XS's activations too (int8 tensor cores keep it on f16): prefill measured 1.99
+        // against a decode yardstick of 1.32-1.68, which moves with expert placement; perplexity did not move.
+        let slack = if gpu.mmq(rusting_strata::quant::GgmlType::IQ2XS) { f32::max(slack, 2.0) } else { slack };
         let mut gm = GpuModel::load(&m, gpu, 512, chunk, 512 << 20, 0).unwrap();
         // Fixed expert placement: adaptive moves change the decode yardstick from run to run (it differed inside the
         // full suite and failed once).
@@ -728,6 +731,7 @@ fn gpu_image_prefill_matches_cpu() {
     for ((bk, gpu), chunk) in [0, 16].into_iter().flat_map(|c| common::backends().into_iter().map(move |b| (b, c))) {
         let bk = format!("{bk} chunk {chunk}");
         eprintln!("backend {bk}");
+        let lax = gpu.volta();
         let mut gm = GpuModel::load(&m, gpu, 256, chunk, 512 << 20, 0).unwrap();
         gm.adapt_every = 0;
         let got = gm.prefill_image(&p, &[feats.clone()]).unwrap();
@@ -736,8 +740,10 @@ fn gpu_image_prefill_matches_cpu() {
         let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         eprintln!("backend {bk}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(&want));
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "backend {bk}");
-        // qwen4exp (hyper-connections, PLE) drifts further from the CPU; qwen4exp_gpu_matches_cpu allows 10% too.
-        let tol = if m.cfg.hc_n > 0 { 0.1 } else { 0.05 };
+        // qwen4exp (hyper-connections, PLE) drifts further from the CPU; qwen4exp_gpu_matches_cpu allows 10% too. So do
+        // the CUDA-core fallbacks (`volta`: sm_70, and TU11x without tensor cores), which sum the products in another
+        // order: the default model on a GTX 1660 SUPER is 4.9% of the range off at one token a forward and 6.1% batched.
+        let tol = if m.cfg.hc_n > 0 || lax { 0.1 } else { 0.05 };
         assert!(diff <= tol * range, "backend {bk}: {diff} vs range {range}");
 
         let mut next = ops::argmax(&got) as u32;
