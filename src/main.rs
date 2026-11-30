@@ -319,6 +319,14 @@ impl Runner<'_> {
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }
     }
+    /// `chat_image` for a serve turn: on one GPU sequence the history (`p.ids[..keep]`) reuses an earlier turn's state
+    /// when the images in it (`keys`) are the same ones. Returns the logits and the tokens reused.
+    fn chat_image_cached(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], keep: usize, keys: &[u64]) -> anyhow::Result<(Vec<f32>, usize)> {
+        match self {
+            Runner::Gpu(g) if keep > 0 && keep < p.ids.len() => g.prefill_image_cached(p, embs, keep, keys),
+            _ => Ok((self.chat_image(p, embs)?, 0)),
+        }
+    }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
         match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
@@ -737,6 +745,8 @@ fn vram_margins(spec: &[String], devices: &[usize]) -> anyhow::Result<Vec<usize>
 struct ImageInput {
     grids: Vec<(usize, usize)>,
     embeddings: Vec<Vec<Vec<f32>>>,
+    /// A hash of each image's source (and projector), in order: what `chat_image_cached` compares across turns.
+    keys: Vec<u64>,
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -789,7 +799,8 @@ fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
         say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
         kept.push((key, (nx, ny), feats));
     }
-    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect() };
+    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect(),
+        keys: kept.iter().map(|e| e.0).collect() };
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
     Ok(input)
 }
@@ -4487,6 +4498,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
                 None => None,
             };
+            let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            // An image prompt's history (all of it but the assistant header), for `chat_image_cached`; 0 when it is not a
+            // prefix of the prompt.
+            let image_keep = match (&vision_prompt, &image_input) {
+                (Some(p), Some(input)) => build_image_prompt(tok, input, &images, &history).ok()
+                    .filter(|h| h.ids.len() < p.ids.len() && p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len()),
+                _ => 0,
+            };
             let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
             // One line per chat request, and one when it finishes (see `log` above).
             say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
@@ -4550,8 +4569,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings)?, 0),
-                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system)?,
+                    Some(p) => {
+                        let input = image_input.as_ref().unwrap();
+                        let (logits, reused) = r.chat_image_cached(p, &input.embeddings, image_keep, &input.keys)?;
+                        (p.ids.clone(), logits, reused)
+                    }
+                    None => r.chat(tok, &prompt, &history, &system)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }

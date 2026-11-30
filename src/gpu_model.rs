@@ -132,7 +132,8 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
 /// rows of its positions in each attention layer.
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy> }
+/// `imgs`: hashes of the images in `ids` (see `GpuModel::saved_imgs`); empty for a text prompt.
+struct Parked { ids: Vec<u32>, owner: u64, imgs: Vec<u64>, parts: Vec<PartCopy> }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
@@ -441,7 +442,7 @@ struct MtpHead {
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64 }
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_imgs: Vec<u64>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64 }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -498,6 +499,9 @@ pub struct GpuModel<'a> {
     saved_pos: usize,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
+    /// Hashes of the images in `saved_ids` when an image prompt's history saved it (`prefill_image_cached`), in
+    /// prompt order: image tokens all carry the same placeholder id, so the ids alone do not tell two images apart.
+    saved_imgs: Vec<u64>,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -1211,13 +1215,14 @@ impl<'a> GpuModel<'a> {
         let reset_counts_after_prefill = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], saved_imgs: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
+        self.saved_imgs.clear();
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -1315,18 +1320,80 @@ impl<'a> GpuModel<'a> {
         self.parked.clear();
         // The saved and stashed states of a model without recurrent state are positions in the KV just cleared.
         (self.saved_ids, self.sys) = (vec![], None);
-        let cur = self.cur;
-        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
+        self.saved_imgs.clear();
+        self.drop_draft_heads();
+        let logits = self.image_run(p, embs, 0, p.ids.len(), between)?;
+        self.rope_offset = p.next_position - self.pos as i32;
+        Ok(logits)
+    }
+
+    /// The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
+    fn drop_draft_heads(&mut self) {
         let t = self.tail_mut();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+    }
+
+    /// `prefill_image` for a chat turn on one sequence: the history (`p.ids[..keep]`, the prompt without its assistant
+    /// header) starts from the longest saved or parked state that it continues with the same images in it (`keys`: a
+    /// hash of each image's source, in prompt order), and the state after the history is saved for the next turn, as
+    /// `prefill_cached` does for text. A follow-up question about an image then reads only the new messages.
+    /// Returns the logits and the tokens reused.
+    pub fn prefill_image_cached(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], keep: usize, keys: &[u64])
+        -> anyhow::Result<(Vec<f32>, usize)> {
+        ensure!(keep < p.ids.len() && keys.len() == p.images.len() && embs.len() == p.images.len(),
+            "prefill_image_cached: keep {keep} of {} tokens, {} keys and {} encodings for {} images", p.ids.len(), keys.len(), embs.len(), p.images.len());
+        let own = self.owner;
+        // The images that start before `n`, and whether `n` falls inside one.
+        let before = |n: usize| p.images.iter().take_while(|s| s.start < n).count();
+        let cuts = |n: usize| p.images.iter().zip(embs).any(|(s, e)| s.start < n && n < s.start + e.len());
+        let fits = |ids: &[u32], imgs: &[u64]| !ids.is_empty() && ids.len() <= keep && p.ids[..keep].starts_with(ids)
+            && !cuts(ids.len()) && imgs == &keys[..before(ids.len())];
+        let saved = self.saved_owner == own && fits(&self.saved_ids, &self.saved_imgs);
+        let hit = if saved { self.saved_ids.len() } else { 0 };
+        let best = self.parked.iter().enumerate().filter(|(_, q)| q.owner == own && fits(&q.ids, &q.imgs))
+            .max_by_key(|(_, q)| q.ids.len()).map(|(i, q)| (i, q.ids.len())).filter(|&(_, n)| n > hit);
+        let from = if let Some((i, n)) = best {
+            self.unpark(i)?;
+            n
+        } else if saved {
+            self.restore_state()?;
+            hit
+        } else {
+            // A conversation's state is parked, not dropped, as for text prompts.
+            self.park()?;
+            self.reset()?;
+            0
+        };
+        self.rows.clear();
+        self.sys = None;
+        self.drop_draft_heads();
+        let mut none = |_: &mut Self| -> anyhow::Result<()> { Ok(()) };
+        if keep > from { self.image_run(p, embs, from, keep, &mut none)?; }
+        self.save_state()?;
+        (self.saved_ids, self.saved_owner, self.saved_imgs) = (p.ids[..keep].to_vec(), own, keys[..before(keep)].to_vec());
+        let logits = self.image_run(p, embs, keep, p.ids.len(), &mut none)?;
+        self.rope_offset = p.next_position - self.pos as i32;
+        Ok((logits, from))
+    }
+
+    /// Prefill `p.ids[from..to]` of an image prompt on top of its first `from` tokens (`self.pos == from`): text runs
+    /// through the batched prefill, their positions following one another (shifted by `rope_offset`); image rows in
+    /// batched forwards of up to a chunk (`prefill_image_rows`). No image may straddle `from` or `to`. Returns the last
+    /// logits (empty when the range ends in image rows or is empty).
+    fn image_run(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
+                 between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        ensure!(self.pos == from, "image_run: at position {} for tokens from {from}", self.pos);
+        let cur = self.cur;
         let mut logits = Vec::new();
-        // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
-        // Image rows go in batched forwards of up to a chunk (`prefill_image_rows`).
-        let mut i = 0;
+        let mut i = from;
         for (span, e) in p.images.iter().zip(embs) {
+            let end = span.start + e.len();
+            if end <= from { continue; }
+            if span.start >= to { break; }
+            ensure!(span.start >= from && end <= to, "image_run: the image at {}..{end} straddles {from}..{to}", span.start);
             if span.start > i {
                 self.rope_offset = p.positions[i][0] - self.pos as i32;
                 logits = self.prefill_with(&p.ids[i..span.start], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
@@ -1341,13 +1408,12 @@ impl<'a> GpuModel<'a> {
                 logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
                 (k, since) = (k + 1, since + 1);
             }
-            i = span.start + e.len();
+            i = end;
         }
-        if i < p.ids.len() {
+        if i < to {
             self.rope_offset = p.positions[i][0] - self.pos as i32;
-            logits = self.prefill_with(&p.ids[i..], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            logits = self.prefill_with(&p.ids[i..to], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
         }
-        self.rope_offset = p.next_position - self.pos as i32;
         Ok(logits)
     }
 
@@ -1389,6 +1455,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved, &mut q.saved);
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
+        std::mem::swap(&mut self.saved_imgs, &mut q.saved_imgs);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
@@ -1698,6 +1765,7 @@ impl<'a> GpuModel<'a> {
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
         self.saved_ids.clear();
+        self.saved_imgs.clear();
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
         Ok(())
     }
@@ -1758,11 +1826,11 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, imgs: self.saved_imgs.clone(), parts }))
     }
 
     fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids) && pk.imgs.starts_with(&old.imgs)));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
@@ -1816,7 +1884,8 @@ impl<'a> GpuModel<'a> {
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        // Image states stay in memory: the file format has no image hashes.
+        self.write_states(path, &self.parked.iter().filter(|p| p.imgs.is_empty()).take(4).collect::<Vec<_>>())
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -1953,7 +2022,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts });
+            loaded.push(Parked { ids, owner, imgs: vec![], parts });
         }
         Ok(loaded)
     }
@@ -2014,6 +2083,7 @@ impl<'a> GpuModel<'a> {
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
             for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
+            m.saved_imgs = p.imgs.clone();
             q = m.next.as_deref_mut();
         }
         self.restore_state()
@@ -2026,6 +2096,7 @@ impl<'a> GpuModel<'a> {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
             for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
             (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            q.saved_imgs.clear();
             p = q.next.as_deref_mut();
         }
         self.restore_state()

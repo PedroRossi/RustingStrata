@@ -271,9 +271,10 @@ impl GpuModel<'_> {
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        // An image prompt's state (`saved_imgs`) never continues a text prompt: its positions are not KV rows.
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_imgs.is_empty() && tokens[..keep].starts_with(&self.saved_ids);
         // The longest parked state this prompt continues, if it beats the saved one and the stash.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.imgs.is_empty() && tokens[..keep].starts_with(&p.ids))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
