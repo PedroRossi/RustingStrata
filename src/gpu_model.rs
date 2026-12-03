@@ -1565,11 +1565,12 @@ impl<'a> GpuModel<'a> {
         while let Some(g) = part {
             if let Some(cache) = g.cache.as_mut() {
                 let keep = reserve.unwrap_or(g.vram_margin);
-                g.gpu.sync()?;
+                g.gpu.sync_freed()?;
                 let before = cache.slot_bytes_total();
                 let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
                 if cache.resize(g.m, &*g.gpu, want)? {
                     g.gpu.graph_clear()?;
+                    g.gpu.sync_freed()?;
                     crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
                         before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
                 }

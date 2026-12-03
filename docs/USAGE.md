@@ -369,13 +369,13 @@ OpenCode and other agents use the OpenAI address.
 - `POST /v1/vram` with `{"reserve_mib": N}` (admin key only, main engine) lends expert-cache VRAM to another program
   on the same GPU, or takes it back. The cache shrinks or grows until N MiB of the card are free, counting what every
   program holds, between one slot a pool and the size it loaded with; `null` (or `{}`) keeps the `--vram-margin` the
-  model loaded with, which grows it back. The experts that lose their slot run on the CPU, so answers go on, slower;
-  growing back fills the slots with the experts routed most lately. It runs between two decode steps and answers
-  `status`, `reserve_mib`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`, `expert_cache_full_mib`,
-  `vram_free_mib` and a `devices` list (one entry per GPU of a split), or 400 with the reason; check `vram_free_mib`
-  against the reserve, since the cache never goes below its floor. The old slots are freed before the new ones are
-  taken, and an error after that leaves the cache unusable: load the model again. Models outside the main engine
-  answer 501. The request follows PolyStrata's `POST /v1/vram`.
+  model loaded with, which grows it back (to a few percent short of its loaded size). The experts that lose their
+  slot run on the CPU, so answers go on, slower; growing back fills the slots with the experts routed most lately. It
+  runs between two decode steps and answers `status`, `reserve_mib`, `expert_slots`, `expert_slots_full`,
+  `expert_cache_mib`, `expert_cache_full_mib`, `vram_free_mib` and a `devices` list (one entry per GPU of a split),
+  or 400 with the reason; check `vram_free_mib` against the reserve, since the cache never goes below its floor. The
+  old slots are freed before the new ones are taken, and an error after that leaves the cache unusable: load the
+  model again. Models outside the main engine answer 501. The request follows PolyStrata's `POST /v1/vram`.
 
 ## Several GPUs
 
