@@ -100,9 +100,9 @@ fn turboquant_kv_modes() {
     // 1. Legacy modes: byte-for-byte the same as main. A change to any shared prefill/decode/store path fails here.
     for kv in ["f16", "q8", "q4", "q2"] {
         let Some(g) = open(kv, kv) else { continue };
-        // main's hashes come from sm_86. Below sm_80 the prefill attention can round differently (Turing runs head_dim
-        // 256 at 16-key tiles, `FA_BK_FOR` in kernels.cu; GTX 16 cards use FMA, Volta m8n8k4), so there the prefill
-        // output is checked against decode, which reads the same cache rows.
+        // main's hashes hold on the sm_80+ prefill path. Below sm_80 the prefill attention can round differently (Turing
+        // runs head_dim 256 at 16-key tiles, `FA_BK_FOR` in kernels.cu; GTX 16 cards use FMA, Volta m8n8k4), so there
+        // the prefill output is checked against decode, which reads the same cache rows.
         let pinned_prefill = g.ctx.compute_capability().unwrap() >= (8, 0);
         let rows: Vec<_> = MAIN_REFERENCE.lines().filter(|l| l.starts_with(kv)).collect();
         for (line, (nh, nkv, hd)) in rows.iter().zip(shapes) {
