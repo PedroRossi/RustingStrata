@@ -107,6 +107,33 @@ fn graph_records_once_and_replays() {
     }
 }
 
+/// The rows an int8 GEMM quantizes its input into grow with the prompt. A graph recorded on the smaller rows must not
+/// write to their old address, which another buffer can have by then.
+#[test]
+fn graph_replay_after_the_int8_rows_grew() {
+    use rusting_strata::{backend::GpuTensor, quant::GgmlType};
+    for (bk, g) in common::backends() {
+        eprintln!("backend {bk}: int8 GEMM {}", g.int8_gemm(GgmlType::Q8_0));
+        let (rows, cols) = (64, 1024);
+        let w: Vec<u8> = (0..rows * cols / 32).flat_map(|b| [0, 0x38].into_iter().chain((0..32).map(move |j| [1i8, -1, 0, 2][(b + j) % 4] as u8))).collect();
+        let w = GpuTensor::new(GgmlType::Q8_0, rows, cols, common::up(&*g, &w));
+        let x = common::up(&*g, &(0..48 * cols).map(|i| (i as f32 * 0.7548777).fract() - 0.5).collect::<Vec<f32>>());
+        let y = g.zeros::<f32>(48 * rows).unwrap();
+        let gemm = |n: usize| g.gemm_dense(&w, n, x.addr(), cols, y.addr(), rows, 0);
+        gemm(8).unwrap();
+        let want = g.get::<f32>(&y, 0, 8 * rows).unwrap();
+        g.graph(7, &mut || gemm(8)).unwrap();
+        gemm(48).unwrap();
+        // As large as the rows of 8 positions, so that it can get their memory.
+        let other = common::up(&*g, &vec![0xA5u8; 8 * (cols + cols / 8 + cols / 4)]);
+        g.put(&vec![0f32; 8 * rows], &y, 0).unwrap();
+        g.graph(7, &mut || gemm(8)).unwrap();
+        assert_eq!(g.get::<f32>(&y, 0, 8 * rows).unwrap(), want, "{bk}: the replay's product");
+        let hit = common::down::<u8>(&*g, &other).iter().filter(|&&b| b != 0xA5).count();
+        assert_eq!(hit, 0, "{bk}: bytes of another buffer the replay overwrote");
+    }
+}
+
 #[test]
 fn host_mailbox_is_shared_with_kernels() {
     for (bk, g) in common::backends() {
