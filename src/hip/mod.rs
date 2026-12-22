@@ -154,6 +154,8 @@ pub struct Gpu {
     /// The same for the routed experts' gate and up (`MOE_GATE_X`): their down GEMMs quantize other rows into `q8` in
     /// between, which would otherwise make every step quantize the layer's input again. As on CUDA (`moe_gate_q8`).
     q8_gate: Mutex<(Buf, Option<[u64; 4]>)>,
+    /// A recorded graph may hold the address of `q8` or `q8_gate` (see `grow_q8`).
+    q8_in_graph: std::sync::atomic::AtomicBool,
     /// Q6_K repack scratch (`STRATA_Q6K_REPACK=1`): (buf, weight ptr, rows, cols, byte stride) of the last repacked
     /// dense weight, or a None key.
     q6r: Mutex<(Buf, Option<[u64; 4]>)>,
@@ -628,7 +630,7 @@ impl Gpu {
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
-                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
+                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)), q8_in_graph: Default::default(),
                  q6r: Mutex::new((q6r, None)) })
     }
 
@@ -956,17 +958,24 @@ impl Gpu {
         Ok(())
     }
 
+    /// Make `q8` or `q8_gate` hold `need` bytes: they grow with the prompt, rows x (cols + scales). The old rows are freed
+    /// here, and a graph recorded on them would still write there: drop the graphs first, as on CUDA.
+    fn grow_q8(&self, b: &mut Buf, need: usize) -> anyhow::Result<()> {
+        if self.q8_in_graph.swap(false, std::sync::atomic::Ordering::Relaxed) { self.graph_clear()?; }
+        self.check_floor(need)?;
+        *b = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        Ok(())
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if self.capturing() { self.q8_in_graph.store(true, std::sync::atomic::Ordering::Relaxed); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need {
-            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
-            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
-        }
+        if q8.0.len() < need { self.grow_q8(&mut q8.0, need)?; }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -1783,11 +1792,11 @@ impl Backend for Gpu {
         let mut q8 = self.q8.lock().unwrap();
         q8.1 = None;
         if !self.wmma_gemm() || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
-        if q8.0.len() < need {
-            if self.capturing() { return Ok(false); }
-            self.check_floor(need)?;
-            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        if self.capturing() {
+            if q8.0.len() < need { return Ok(false); }
+            self.q8_in_graph.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if q8.0.len() < need { self.grow_q8(&mut q8.0, need)?; }
         let xq = self.ptr(&q8.0);
         launch!(self, "rms_norm_streams_q8", cfg(((nt * hc) as u32, 1), 512, 0), x, w, out, n as i32, eps, hc as i32, xq);
         // The key a gemm_dense of `out` (rows hc * n apart) has: the rows are those it would quantize.
